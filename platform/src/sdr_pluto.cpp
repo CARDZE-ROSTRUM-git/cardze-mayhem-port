@@ -35,6 +35,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -327,6 +328,17 @@ std::vector<DeviceInfo> pluto_enumerate() {
         }
         if (n > 0) iio_context_info_list_free(info);
         iio_scan_context_destroy(scan);
+    }
+
+    /* A networked Pluto is reached with "ip:<host>"; MAYHEM_PLUTO_URI names
+     * one explicitly so it shows up in the launcher even though it is not
+     * USB-attached. */
+    if (const char* env_uri = std::getenv("MAYHEM_PLUTO_URI"); env_uri && *env_uri) {
+        DeviceInfo dev;
+        dev.driver = "pluto";
+        dev.args = env_uri;
+        dev.name = std::string("PlutoSDR (") + env_uri + ")";
+        out.push_back(std::move(dev));
     }
 
     /* Also try a plain default context (covers a local/on-Pluto build). */
