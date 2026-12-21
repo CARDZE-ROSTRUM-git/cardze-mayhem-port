@@ -34,7 +34,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -138,15 +140,38 @@ class PlutoDevice : public Device {
     bool is_open() const override { return open_; }
 
     bool set_sample_rate(double hz) override {
-        if (phy_dev_ == nullptr) return false;
-        return iio_device_attr_write_longlong(phy_dev_, "sampling_frequency",
-                                              static_cast<long long>(hz)) >= 0;
+        if (phy_chn_ == nullptr) return false;
+        /* sampling_frequency is a channel attribute of voltage0 on ad9361-phy,
+         * not a device attribute: the device-level write fails and the change
+         * is silently lost. The rate change is also rejected while a stream is
+         * active, so drop the RX buffer, reconfigure, then recreate it
+         * (stop -> configure -> start). */
+        iio_buffer* live = buf_;
+        if (live != nullptr) {
+            iio_buffer_destroy(live);
+            buf_ = nullptr;
+        }
+        const long long v = static_cast<long long>(hz);
+        const bool ok = iio_channel_attr_write_longlong(
+            phy_chn_, "sampling_frequency", v) >= 0;
+        /* FDD keeps TXSAMP tied to RXSAMP: mirror the same rate onto the TX
+         * channel instead of relying on an independent TX rate (the driver
+         * rejects differing rates with EINVAL). */
+        if (ok && phy_dev_ != nullptr) {
+            iio_channel* txch =
+                iio_device_find_channel(phy_dev_, "voltage0", true);
+            if (txch != nullptr)
+                iio_channel_attr_write_longlong(txch, "sampling_frequency", v);
+        }
+        if (live != nullptr)
+            buf_ = iio_device_create_buffer(rx_dev_, kBufferSamples, false);
+        return ok && (live == nullptr || buf_ != nullptr);
     }
 
     double sample_rate() const override {
         long long v = 0;
-        if (phy_dev_ != nullptr &&
-            iio_device_attr_read_longlong(phy_dev_, "sampling_frequency", &v) >= 0) {
+        if (phy_chn_ != nullptr &&
+            iio_channel_attr_read_longlong(phy_chn_, "sampling_frequency", &v) >= 0) {
             return static_cast<double>(v);
         }
         return 0.0;
@@ -190,9 +215,9 @@ class PlutoDevice : public Device {
     }
 
     bool set_bandwidth(double hz) override {
-        if (phy_dev_ == nullptr) return false;
-        return iio_device_attr_write_longlong(phy_dev_, "rf_bandwidth",
-                                              static_cast<long long>(hz)) >= 0;
+        if (phy_chn_ == nullptr) return false;
+        return iio_channel_attr_write_longlong(phy_chn_, "rf_bandwidth",
+                                               static_cast<long long>(hz)) >= 0;
     }
 
     bool set_bias_tee(bool /*on*/) override {
@@ -246,8 +271,11 @@ class PlutoDevice : public Device {
         if (tx_gain_chn_ == nullptr) return false;
         /* The TX channel only accepts a hardwaregain once it is in manual mode. */
         iio_channel_attr_write(tx_gain_chn_, "gain_control_mode", "manual");
-        return iio_channel_attr_write_longlong(tx_gain_chn_, "hardwaregain",
-                                               static_cast<long long>(db)) >= 0;
+        /* TX hardwaregain accepts 0.25 dB steps; write it as text so a
+         * fractional dB value is not truncated to an integer. */
+        char txt[32];
+        std::snprintf(txt, sizeof(txt), "%.2f", db);
+        return iio_channel_attr_write(tx_gain_chn_, "hardwaregain", txt) >= 0;
     }
 
     size_t write(const int8_t* src, size_t count) override {
@@ -256,6 +284,10 @@ class PlutoDevice : public Device {
         if (tx_buf_ == nullptr) {
             tx_buf_ = iio_device_create_buffer(tx_dev_, kBufferSamples, false);
             if (tx_buf_ == nullptr) return 0;
+            /* write() fills only the head of the buffer; zero it once at
+             * creation so the untouched tail transmits silence, not garbage. */
+            std::memset(iio_buffer_start(tx_buf_), 0,
+                        static_cast<size_t>(kBufferSamples) * 4);
         }
 
         uint8_t* p = static_cast<uint8_t*>(iio_buffer_start(tx_buf_));
@@ -327,6 +359,17 @@ std::vector<DeviceInfo> pluto_enumerate() {
         }
         if (n > 0) iio_context_info_list_free(info);
         iio_scan_context_destroy(scan);
+    }
+
+    /* A networked Pluto is reached with "ip:<host>"; MAYHEM_PLUTO_URI names
+     * one explicitly so it shows up in the launcher even though it is not
+     * USB-attached. */
+    if (const char* env_uri = std::getenv("MAYHEM_PLUTO_URI"); env_uri && *env_uri) {
+        DeviceInfo dev;
+        dev.driver = "pluto";
+        dev.args = env_uri;
+        dev.name = std::string("PlutoSDR (") + env_uri + ")";
+        out.push_back(std::move(dev));
     }
 
     /* Also try a plain default context (covers a local/on-Pluto build). */
